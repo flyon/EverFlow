@@ -82,3 +82,7 @@ No Python packages are required. If the script is not able to affect the current
 - Optional `--targetApp=vscode` checks/focuses VS Code at startup, returns to the terminal, maximizes VS Code on Windows before activity, and pauses later if VS Code cannot be focused.
 - Optional `--activity` sets what the activity does: `move` (mouse movement only; default), `move+scroll` (no clicks), or `all` (move, scroll, click).
 - Optional `--silent` hides operational logs after a short startup animation.
+
+## Releasing
+
+Bump `version` in `package.json` and push to `main`. The `Publish to npm` GitHub Actions workflow checks the script on macOS and publishes the new version to npm via trusted publishing (OIDC); pushes that don't change the version publish nothing.
