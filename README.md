@@ -9,31 +9,31 @@ It runs quietly from a terminal, waits for a period of inactivity, then keeps th
 With Node/npm installed:
 
 ```bash
-npx github:flyon/EverFlow
+npx everactive
 ```
 
 With scrolling and clicking as well as mouse movement:
 
 ```bash
-npx github:flyon/EverFlow --activity=all
+npx everactive --activity=all
 ```
 
 Only during working hours, with a lunch break from 13:00 to 14:00:
 
 ```bash
-npx github:flyon/EverFlow --activeHours=9-13,14-17
+npx everactive --activeHours=9-13,14-17
 ```
 
 Minimal terminal output:
 
 ```bash
-npx github:flyon/EverFlow --activeHours=9-13,14-17 --silent
+npx everactive --activeHours=9-13,14-17 --silent
 ```
 
 Keep activity scoped to VS Code:
 
 ```bash
-npx github:flyon/EverFlow --activeHours=9-13,14-17 --targetApp=vscode
+npx everactive --activeHours=9-13,14-17 --targetApp=vscode
 ```
 
 Or run the Python file directly:

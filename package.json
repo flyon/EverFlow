@@ -1,10 +1,14 @@
 {
-  "name": "everflow",
+  "name": "everactive",
   "version": "0.1.0",
-  "private": true,
-  "description": "Small desktop session flow helper.",
+  "description": "Keeps your desktop session and chat status active during long-running work.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/flyon/EverFlow.git"
+  },
   "type": "module",
   "bin": {
+    "everactive": "bin/everflow.js",
     "everflow": "bin/everflow.js"
   },
   "files": [
