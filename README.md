@@ -12,28 +12,28 @@ With Node/npm installed:
 npx github:flyon/EverFlow
 ```
 
-With an automatic evening pause and user-activity resume:
+With scrolling and clicking as well as mouse movement:
 
 ```bash
-npx github:flyon/EverFlow --autoPause=6pm --autoResume
+npx github:flyon/EverFlow --activity=all
+```
+
+Only during working hours, with a lunch break from 13:00 to 14:00:
+
+```bash
+npx github:flyon/EverFlow --activeHours=9-13,14-17
 ```
 
 Minimal terminal output:
 
 ```bash
-npx github:flyon/EverFlow --autoPause=18:00 --autoResume --silent
+npx github:flyon/EverFlow --activeHours=9-13,14-17 --silent
 ```
 
 Keep activity scoped to VS Code:
 
 ```bash
-npx github:flyon/EverFlow --autoPause=18:00 --autoResume --targetApp=vscode
-```
-
-With VS Code targeting, lunch pause, and evening pause:
-
-```bash
-npx github:flyon/EverFlow --targetApp=vscode --lunchPause=13:00-14:00 --autoPause=18:00 --autoResume
+npx github:flyon/EverFlow --activeHours=9-13,14-17 --targetApp=vscode
 ```
 
 Or run the Python file directly:
@@ -76,9 +76,9 @@ No Python packages are required. If the script is not able to affect the current
 - No Python packages are required.
 - Defaults to the centered third of the main display.
 - Auto-starts after 3 minutes of inactivity.
-- Optional `--autoPause` accepts local times like `6pm`, `6:30pm`, `18:00`, or `1830`.
-- The auto-pause time is randomized by +/-10 minutes by default; adjust with `--pauseJitterMinutes=0`.
-- With `--autoResume`, a scheduled pause stays active overnight and resumes only after user input before the next pause time.
-- Optional `--lunchPause=13:00-14:00` pauses for that exact bounded window and resumes automatically afterward.
+- Optional `--activeHours=9-13,14-17` only runs inside those local time ranges and resumes automatically at each start time, every day. Gaps between ranges are breaks. Times accept `9`, `9am`, `9:30`, `13:00`, `1pm`, or `1330`.
+- Each active-hours start and end time shifts randomly by up to +/-5 minutes per day; adjust with `--jitterMinutes=N`, or `--jitterMinutes=0` for exact times. (The older `--autoPause` keeps its +/-10 minute default.)
+- The older `--autoPause=18:00`, `--autoResume`, and `--lunchPause=13:00-14:00` flags still work, but can't be combined with `--activeHours`.
 - Optional `--targetApp=vscode` checks/focuses VS Code at startup, returns to the terminal, maximizes VS Code on Windows before activity, and pauses later if VS Code cannot be focused.
+- Optional `--activity` sets what the activity does: `move` (mouse movement only; default), `move+scroll` (no clicks), or `all` (move, scroll, click).
 - Optional `--silent` hides operational logs after a short startup animation.

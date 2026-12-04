@@ -18,12 +18,13 @@ import argparse
 import ctypes
 import datetime as dt
 import math
+import os
 import random
 import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 IS_MACOS = sys.platform == "darwin"
@@ -285,10 +286,21 @@ def current_time_label() -> str:
     return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def log(message: str, silent: bool = False) -> None:
+ANSI_BLUE = "\033[34m"
+ANSI_RESET = "\033[0m"
+
+
+def log(message: str, silent: bool = False, color: str | None = None) -> None:
     if silent:
         return
-    print(f"[{current_time_label()}] {message}", flush=True)
+    line = f"[{current_time_label()}] {message}"
+    if color and sys.stdout.isatty():
+        line = f"{color}{line}{ANSI_RESET}"
+    print(line, flush=True)
+
+
+def log_startup(message: str, silent: bool = False) -> None:
+    log(message, silent, color=ANSI_BLUE)
 
 
 def run_silent_intro() -> None:
@@ -442,7 +454,7 @@ def prove_target_app_focus(target_app: str, silent: bool = False) -> bool:
 
 def parse_time_of_day(value: str) -> int:
     normalized = value.strip().lower().replace(" ", "")
-    formats = ["%I:%M%p", "%I%p", "%H:%M", "%H%M", "%H"]
+    formats = ["%I:%M%p", "%I%p", "%H:%M", "%H", "%H%M"]
     for time_format in formats:
         try:
             parsed = dt.datetime.strptime(normalized, time_format).time()
@@ -470,6 +482,39 @@ def parse_time_range(value: str) -> LunchPause:
     return LunchPause(start_minutes=start_minutes, end_minutes=end_minutes)
 
 
+def parse_active_hours(value: str) -> list[tuple[int, int]]:
+    windows = []
+    for part in value.split(","):
+        if not part.strip():
+            continue
+        if "-" not in part:
+            raise argparse.ArgumentTypeError("Use ranges like 9-13,14-17 or 9am-1pm,2pm-5:30pm.")
+        start_value, end_value = part.split("-", 1)
+        start_minutes = parse_time_of_day(start_value)
+        end_minutes = parse_time_of_day(end_value)
+        if start_minutes >= end_minutes:
+            raise argparse.ArgumentTypeError(f"Active range '{part.strip()}' must end after it starts on the same day.")
+        windows.append((start_minutes, end_minutes))
+    if not windows:
+        raise argparse.ArgumentTypeError("Use ranges like 9-13,14-17 or 9am-1pm,2pm-5:30pm.")
+    return sorted(windows)
+
+
+def format_active_hours(windows: list[tuple[int, int]]) -> str:
+    return ", ".join(f"{format_minutes(start)}-{format_minutes(end)}" for start, end in windows)
+
+
+def parse_activity(value: str) -> str:
+    normalized = value.strip().lower().replace(" ", "").replace("-", "+").replace("_", "+")
+    if normalized in ("all", "move+scroll+click"):
+        return "all"
+    if normalized in ("move+scroll", "scroll"):
+        return "move+scroll"
+    if normalized in ("move", "mouse"):
+        return "move"
+    raise argparse.ArgumentTypeError("Use one of: all, move+scroll, move.")
+
+
 def format_minutes(minutes: int) -> str:
     minutes = minutes % (24 * 60)
     hour = minutes // 60
@@ -479,6 +524,14 @@ def format_minutes(minutes: int) -> str:
     if minute == 0:
         return f"{display_hour}{suffix}"
     return f"{display_hour}:{minute:02d}{suffix}"
+
+
+@dataclass
+class ActiveHours:
+    windows: list[tuple[int, int]]
+    jitter_minutes: int = 5
+    paused: bool = False
+    effective_windows: dict[dt.date, list[tuple[int, int]]] = field(default_factory=dict)
 
 
 def effective_pause_minutes(schedule: AutoPauseSchedule, today: dt.date | None = None) -> int:
@@ -586,6 +639,77 @@ def wait_for_lunch_resume(lunch_pause: LunchPause, silent: bool = False) -> None
         lunch_pause.resumed_for_date = dt.date.today()
         mark_automation_activity()
         log(f"Resuming activity because lunch pause ended at {format_minutes(lunch_pause.end_minutes)}.", silent)
+
+
+def active_windows_for_date(active_hours: ActiveHours, day: dt.date) -> list[tuple[int, int]]:
+    if day not in active_hours.effective_windows:
+        jitter = active_hours.jitter_minutes
+        windows = []
+        for start, end in active_hours.windows:
+            start = min(24 * 60 - 1, max(0, start + random.randint(-jitter, jitter)))
+            end = min(24 * 60, max(start + 1, end + random.randint(-jitter, jitter)))
+            windows.append((start, end))
+        active_hours.effective_windows = {
+            known_day: known_windows
+            for known_day, known_windows in active_hours.effective_windows.items()
+            if known_day >= day - dt.timedelta(days=1)
+        }
+        active_hours.effective_windows[day] = windows
+    return active_hours.effective_windows[day]
+
+
+def is_outside_active_hours(active_hours: ActiveHours | None) -> bool:
+    if active_hours is None:
+        return False
+    now = dt.datetime.now()
+    current_minutes = now.hour * 60 + now.minute
+    windows = active_windows_for_date(active_hours, now.date())
+    return not any(start <= current_minutes < end for start, end in windows)
+
+
+def next_active_start(active_hours: ActiveHours) -> int:
+    now = dt.datetime.now()
+    current_minutes = now.hour * 60 + now.minute
+    for start, _end in active_windows_for_date(active_hours, now.date()):
+        if start > current_minutes:
+            return start
+    return active_windows_for_date(active_hours, now.date() + dt.timedelta(days=1))[0][0]
+
+
+def wait_for_active_hours(active_hours: ActiveHours, silent: bool = False) -> None:
+    if not active_hours.paused:
+        active_hours.paused = True
+        log(
+            f"Pausing activity because it is outside active hours; resuming automatically at "
+            f"{format_minutes(next_active_start(active_hours))}.",
+            silent,
+        )
+
+    while RUNNING and is_outside_active_hours(active_hours):
+        time.sleep(min(30, max(1, minutes_until(next_active_start(active_hours)) * 60)))
+
+    if RUNNING:
+        active_hours.paused = False
+        mark_automation_activity()
+        log("Resuming activity because active hours started.", silent)
+
+
+def wait_for_pause(
+    schedule: AutoPauseSchedule | None,
+    lunch_pause: LunchPause | None,
+    active_hours: ActiveHours | None,
+    silent: bool = False,
+) -> bool:
+    if is_lunch_pause_active(lunch_pause):
+        wait_for_lunch_resume(lunch_pause, silent)
+        return True
+    if should_auto_pause(schedule):
+        wait_for_auto_resume(schedule, silent)
+        return True
+    if is_outside_active_hours(active_hours):
+        wait_for_active_hours(active_hours, silent)
+        return True
+    return False
 
 
 def sleep_interruptible(seconds: float, stop_on_user_activity: bool = False) -> bool:
@@ -699,10 +823,15 @@ def smooth_scroll(total_lines: int) -> None:
             return
 
 
-def choose_actions() -> list[str]:
+def choose_actions(activity: str = "move") -> list[str]:
     actions = ["move"]
+    if activity == "move":
+        return actions
     roll = random.randrange(100)
     if roll < 30:
+        return actions
+    if activity == "move+scroll":
+        actions.append("scroll")
         return actions
     if roll >= 78:
         if random.random() < 0.5:
@@ -728,6 +857,8 @@ def run(
     lunch_pause: LunchPause | None = None,
     silent: bool = False,
     target_app: str | None = None,
+    activity: str = "move",
+    active_hours: ActiveHours | None = None,
 ) -> None:
     if IS_MACOS and not APP.AXIsProcessTrusted():
         print("Accessibility permission is not enabled.")
@@ -736,51 +867,60 @@ def run(
 
     scroll_direction = 1 if random.random() < 0.5 else -1
     platform_name = "macOS" if IS_MACOS else "Windows"
+    if IS_WINDOWS:
+        os.system("")  # Enables ANSI colors in classic Windows consoles.
     if silent:
         run_silent_intro()
-    log(f"EverFlow headless armed on {platform_name}.", silent)
-    log(f"Using area x={area.x:.0f}, y={area.y:.0f}, w={area.width:.0f}, h={area.height:.0f}.", silent)
-    log(f"Waiting for inactivity; activity starts after {idle_threshold_seconds} idle seconds.", silent)
+    log_startup(f"EverFlow headless armed on {platform_name}.", silent)
+    log_startup(f"Using area x={area.x:.0f}, y={area.y:.0f}, w={area.width:.0f}, h={area.height:.0f}.", silent)
+    log_startup(f"Waiting for inactivity; activity starts after {idle_threshold_seconds} idle seconds.", silent)
     if schedule and schedule.pause_minutes is not None:
         resume_text = " and resumes on user activity" if schedule.auto_resume else ""
         todays_pause = effective_pause_minutes(schedule)
-        log(
+        log_startup(
             f"Scheduled pause is centered on {format_minutes(schedule.pause_minutes)} "
             f"with +/-{schedule.jitter_minutes}m jitter; today's pause time is {format_minutes(todays_pause)}{resume_text}.",
             silent,
         )
     if lunch_pause:
-        log(
+        log_startup(
             f"Lunch pause is enabled from {format_minutes(lunch_pause.start_minutes)} "
             f"to {format_minutes(lunch_pause.end_minutes)} and resumes automatically.",
             silent,
         )
     if target_app:
-        log(f"Target app guard is enabled for '{target_app}'; activity will pause if it cannot be focused.", silent)
+        log_startup(f"Target app guard is enabled for '{target_app}'; activity will pause if it cannot be focused.", silent)
         prove_target_app_focus(target_app, silent)
-    log("Stop with Ctrl+C or close this terminal.", silent)
+    log_startup(f"Activity level is '{activity}'; change it with --activity=move, --activity=move+scroll, or --activity=all.", silent)
+    if active_hours:
+        log_startup(
+            f"Active hours are {format_active_hours(active_hours.windows)}; activity resumes automatically at each start time.",
+            silent,
+        )
+        if active_hours.jitter_minutes:
+            log_startup(
+                f"Each start and end shifts randomly by up to +/-{active_hours.jitter_minutes}m per day "
+                f"(today: {format_active_hours(active_windows_for_date(active_hours, dt.date.today()))}); "
+                "change with --jitterMinutes=N, or --jitterMinutes=0 for exact times.",
+                silent,
+            )
+        else:
+            log_startup("Active hour edges are exact; add random variation with --jitterMinutes=5.", silent)
+    elif not (schedule and schedule.pause_minutes is not None) and not lunch_pause:
+        log_startup("No active hours set; runs at any time. Limit it with --activeHours=9-13,14-17 (breaks are the gaps).", silent)
+    log_startup("Stop with Ctrl+C or close this terminal.", silent)
 
     while RUNNING:
-        if is_lunch_pause_active(lunch_pause):
-            wait_for_lunch_resume(lunch_pause, silent)
-            continue
-        if should_auto_pause(schedule):
-            wait_for_auto_resume(schedule, silent)
+        if wait_for_pause(schedule, lunch_pause, active_hours, silent):
             continue
         log("Waiting because activity has not reached the idle threshold yet.", silent)
         while RUNNING and idle_seconds() < idle_threshold_seconds:
-            if is_lunch_pause_active(lunch_pause):
-                wait_for_lunch_resume(lunch_pause, silent)
-                break
-            if should_auto_pause(schedule):
-                wait_for_auto_resume(schedule, silent)
+            if wait_for_pause(schedule, lunch_pause, active_hours, silent):
                 break
             time.sleep(1)
         if not RUNNING:
             break
-        if is_lunch_pause_active(lunch_pause):
-            continue
-        if should_auto_pause(schedule):
+        if is_lunch_pause_active(lunch_pause) or should_auto_pause(schedule) or is_outside_active_hours(active_hours):
             continue
 
         if target_app and not focus_target_app(target_app):
@@ -791,11 +931,7 @@ def run(
         log(f"Starting activity because idle threshold reached; idle={idle_seconds():.1f}s.", silent)
         mark_automation_activity()
         while RUNNING:
-            if is_lunch_pause_active(lunch_pause):
-                wait_for_lunch_resume(lunch_pause, silent)
-                break
-            if should_auto_pause(schedule):
-                wait_for_auto_resume(schedule, silent)
+            if wait_for_pause(schedule, lunch_pause, active_hours, silent):
                 break
             wait_ms = random.randint(min_interval_ms, max(max_interval_ms, min_interval_ms + 250))
             if not sleep_interruptible(wait_ms / 1000.0, stop_on_user_activity=True):
@@ -803,11 +939,7 @@ def run(
                 break
             if not RUNNING:
                 break
-            if is_lunch_pause_active(lunch_pause):
-                wait_for_lunch_resume(lunch_pause, silent)
-                break
-            if should_auto_pause(schedule):
-                wait_for_auto_resume(schedule, silent)
+            if wait_for_pause(schedule, lunch_pause, active_hours, silent):
                 break
 
             if target_app and not focus_target_app(target_app):
@@ -816,7 +948,7 @@ def run(
                 break
 
             target = random_point(area)
-            actions = choose_actions()
+            actions = choose_actions(activity)
             move_naturally(target)
             if user_activity_detected():
                 log("Pausing activity because user input was detected during mouse movement.", silent)
@@ -825,11 +957,7 @@ def run(
             for action in actions[1:]:
                 if not RUNNING:
                     break
-                if is_lunch_pause_active(lunch_pause):
-                    wait_for_lunch_resume(lunch_pause, silent)
-                    break
-                if should_auto_pause(schedule):
-                    wait_for_auto_resume(schedule, silent)
+                if wait_for_pause(schedule, lunch_pause, active_hours, silent):
                     break
                 if not sleep_interruptible(0.12, stop_on_user_activity=True):
                     log(f"Pausing activity because user input was detected before {action}.", silent)
@@ -869,12 +997,14 @@ def parse_args() -> argparse.Namespace:
         help="Show a brief startup animation, clear the terminal, then keep only a minimal running message.",
     )
     parser.add_argument(
+        "--jitterMinutes",
+        "--jitter-minutes",
         "--pauseJitterMinutes",
         "--pause-jitter-minutes",
-        dest="pause_jitter_minutes",
+        dest="jitter_minutes",
         type=int,
-        default=10,
-        help="Randomize the daily auto-pause time by this many minutes in either direction. Default: 10.",
+        help="Randomize each scheduled start/end time by up to this many minutes either way, per day. "
+        "Default: 5 for --activeHours, 10 for --autoPause. Use 0 for exact times.",
     )
     parser.add_argument(
         "--targetApp",
@@ -889,10 +1019,26 @@ def parse_args() -> argparse.Namespace:
         type=parse_time_range,
         help="Pause for a bounded lunch window, for example 13:00-14:00 or 1pm-2pm. Resumes automatically at the end.",
     )
+    parser.add_argument(
+        "--activeHours",
+        "--active-hours",
+        dest="active_hours",
+        type=parse_active_hours,
+        help="Only run during these local time ranges, for example 9-13,14-17. Resumes automatically at each start time.",
+    )
+    parser.add_argument(
+        "--activity",
+        type=parse_activity,
+        default="move",
+        help="Activity level: 'move' (mouse movement only), 'move+scroll', or 'all' (move, scroll, click). Default: move.",
+    )
     argv = sys.argv[1:]
     if argv and argv[0] == "--":
         argv = argv[1:]
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.active_hours and (args.auto_pause is not None or args.auto_resume or args.lunch_pause):
+        parser.error("--activeHours replaces --autoPause, --autoResume, and --lunchPause; use it on its own.")
+    return args
 
 
 if __name__ == "__main__":
@@ -902,9 +1048,15 @@ if __name__ == "__main__":
         schedule=AutoPauseSchedule(
             pause_minutes=args.auto_pause,
             auto_resume=args.auto_resume,
-            jitter_minutes=max(0, args.pause_jitter_minutes),
+            jitter_minutes=max(0, 10 if args.jitter_minutes is None else args.jitter_minutes),
         ),
         lunch_pause=args.lunch_pause,
         silent=args.silent,
         target_app=args.target_app,
+        activity=args.activity,
+        active_hours=(
+            ActiveHours(windows=args.active_hours, jitter_minutes=max(0, 5 if args.jitter_minutes is None else args.jitter_minutes))
+            if args.active_hours
+            else None
+        ),
     )
